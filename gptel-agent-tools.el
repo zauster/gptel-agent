@@ -553,6 +553,17 @@ diagnostics."
                       results))))))
       (string-join (nreverse results) "\n\n"))))
 
+(defun gptel-agent--eval-bash (command)
+  "Execute a bash command and return its output.
+
+COMMAND is the bash command string to execute."
+  (with-temp-buffer
+    (let* ((exit-code (call-process "bash" nil (current-buffer) nil "-c" command))
+           (output (buffer-string)))
+      (if (zerop exit-code)
+          output
+        (format "Command failed with exit code %d:\nSTDOUT+STDERR:\n%s" exit-code output)))))
+
 ;;; Filesystem tools
 ;;;; Make directories
 ;;;; Writing to files
@@ -634,6 +645,19 @@ diagnostics."
       (delete-line)
       (insert (format "@@ -%d,%d +%d,%d @@\n"
                       orig-line orig-count new-line new-count)))))
+
+(defun gptel-agent--mkdir (parent name)
+  "Create directory NAME inside PARENT.
+
+PARENT is the path to the parent directory.
+NAME is the name of the directory to create.
+Returns a success message string if creation succeeds.
+Signals an error if directory creation fails."
+  (condition-case errdata
+      (progn
+        (make-directory (expand-file-name name parent) t)
+        (format "Directory %s created/verified in %s" name parent))
+    (error "Error creating directory %s in %s:\n%S" name parent errdata)))
 
 (defun gptel-agent--edit-files (path &optional old-str new-str-or-diff diffp)
   "Replace text in file(s) at PATH using either string matching or unified diff.
@@ -916,6 +940,67 @@ Please specify a line range to read")
                 (setq byte-offset (+ byte-offset chunk-size))))))
 
         (buffer-string)))))
+
+(defun gptel-agent--write-file (path filename content)
+  "Write CONTENT to a file named FILENAME in directory PATH.
+
+PATH and FILENAME should be strings specifying the directory path
+and filename respectively.  CONTENT should be a string containing
+the data to write.  Creates the file and any parent directories as needed.
+
+Returns a string confirming the file was created, or signals an error
+if the operation fails."
+  (unless (and (stringp path) (stringp filename) (stringp content))
+    (error "PATH, FILENAME or CONTENT is not a string, cancelling action"))
+  (let ((full-path (expand-file-name filename path)))
+    (condition-case errdata
+        (with-temp-buffer
+          (insert content)
+          (write-file full-path)
+          (format "Created file %s in %s" filename path))
+      (error "Error: Could not write file %s:\n%S" path errdata))))
+
+(defun gptel-agent--glob (pattern &optional path depth)
+  "Find files matching PATTERN using the external `tree' command.
+
+PATTERN is a glob pattern like \"*.el\" or \"*test*.py\".
+PATH is the directory to search in; defaults to the current
+directory if nil or omitted.
+DEPTH limits the search depth; unlimited if nil or omitted.
+
+Requires the `tree' executable to be installed and available in
+`exec-path'.
+
+Returns a string containing the output from `tree', listing all
+matching files with their full paths, sorted by modification
+time.
+
+Signals an error if:
+- PATTERN is empty,
+- PATH is non-nil but is not a readable directory, or
+- the `tree' executable is not found."
+  (when (string-empty-p pattern)
+    (error "Error: pattern must not be empty"))
+  (if path
+      (unless (and (file-readable-p path) (file-directory-p path))
+        (error "Error: path %s is not readable" path))
+    (setq path "."))
+  (unless (executable-find "tree")
+    (error "Error: Executable `tree' not found.  This tool cannot be used"))
+  (let ((full-path (expand-file-name path)))
+    (with-temp-buffer
+      (let* ((args (list "-l" "-f" "-i" "-I" ".git"
+                         "--sort=mtime" "--ignore-case"
+                         "--prune" "-P" pattern full-path))
+             (args (if (natnump depth)
+                       (nconc args (list "-L" (number-to-string depth)))
+                     args))
+             (exit-code (apply #'call-process "tree" nil t nil args)))
+        (when (/= exit-code 0)
+          (goto-char (point-min))
+          (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
+                          exit-code))))
+      (buffer-string))))
 
 (defun gptel-agent--grep (regex path &optional glob context-lines)
   "Search for REGEX in file or directory at PATH using ripgrep.
@@ -1217,16 +1302,7 @@ Error details: %S"
 
 (gptel-make-tool
  :name "Bash"
- :function (lambda (command)
-             "Execute a bash command and return its output.
-
-COMMAND is the bash command string to execute."
-             (with-temp-buffer
-               (let* ((exit-code (call-process "bash" nil (current-buffer) nil "-c" command))
-                      (output (buffer-string)))
-                 (if (zerop exit-code)
-                     output
-                   (format "Command failed with exit code %d:\nSTDOUT+STDERR:\n%s" exit-code output)))))
+ :function #'gptel-agent--eval-bash
  :description "Execute Bash commands.
 
 This tool provides access to a Bash shell with GNU coreutils (or equivalents) available.
@@ -1377,12 +1453,7 @@ too."
 (gptel-make-tool
  :name "Mkdir"
  :description "Create a new directory with the given name in the specified parent directory"
- :function (lambda (parent name)
-             (condition-case errdata
-                 (progn
-                   (make-directory (expand-file-name name parent) t)
-                   (format "Directory %s created/verified in %s" name parent))
-               (error "Error creating directory %s in %s:\n%S" name parent errdata)))
+ :function #'gptel-agent--mkdir
  :args (list '( :name "parent"
                 :type "string"
                 :description "The parent directory where the new directory should be created, e.g. /tmp")
@@ -1465,16 +1536,7 @@ specific location with no changes to the surrounding context."
  :description "Create a new file with the specified content.
 Overwrites an existing file, so use with care!
 Consider using the more granular tools \"Insert\" or \"Edit\" first."
- :function (lambda (path filename content)
-             (unless (and (stringp path) (stringp filename) (stringp content))
-               (error "PATH, FILENAME or CONTENT is not a string, cancelling action"))
-             (let ((full-path (expand-file-name filename path)))
-               (condition-case errdata
-                   (with-temp-buffer
-                     (insert content)
-                     (write-file full-path)
-                     (format "Created file %s in %s" filename path))
-                 (error "Error: Could not write file %s:\n%S" path errdata))))
+ :function #'gptel-agent--write-file
  :args (list '( :name "path"
                 :type "string"
                 :description "The directory where to create the file, \".\" is the current directory.")
@@ -1499,29 +1561,7 @@ Consider using the more granular tools \"Insert\" or \"Edit\" first."
   of globbing and grepping, use the \"task\" tool instead
 - You can call multiple tools in a single response.  It is always better to
   speculatively perform multiple searches in parallel if they are potentially useful."
- :function (lambda (pattern &optional path depth)
-             (when (string-empty-p pattern)
-               (error "Error: pattern must not be empty"))
-             (if path
-                 (unless (and (file-readable-p path) (file-directory-p path))
-                   (error "Error: path %s is not readable" path))
-               (setq path "."))
-             (unless (executable-find "tree")
-               (error "Error: Executable `tree` not found.  This tool cannot be used"))
-             (let ((full-path (expand-file-name path)))
-               (with-temp-buffer
-                 (let* ((args (list "-l" "-f" "-i" "-I" ".git"
-                                    "--sort=mtime" "--ignore-case"
-                                    "--prune" "-P" pattern full-path))
-                        (args (if (natnump depth)
-                                  (nconc args (list "-L" (number-to-string depth)))
-                                args))
-                        (exit-code (apply #'call-process "tree" nil t nil args)))
-                   (when (/= exit-code 0)
-                     (goto-char (point-min))
-                     (insert (format "Glob failed with exit code %d\n.STDOUT:\n\n"
-                                     exit-code))))
-                 (buffer-string))))
+ :function #'gptel-agent--glob
  :args '(( :name "pattern"
            :type string
            :description "Glob pattern to match, for example \"*.el\". Must not be empty.
